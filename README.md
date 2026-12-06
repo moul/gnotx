@@ -2,7 +2,8 @@
 
 A drop-in for `gnokey maketx` that fills in what the command left out: measured gas, the chain id, the key, and a working RPC endpoint.
 
-**A personal tool, not audited. Use it if and only if you know it is good for you.**
+> [!WARNING]
+> **Personal tool, not audited.** Use it if and only if you know it is good for you.
 
 gnotx never sees a private key. It measures, composes, and then runs `gnokey`, which signs with its usual password prompt.
 
