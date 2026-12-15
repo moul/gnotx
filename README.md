@@ -55,6 +55,10 @@ Built-in endpoints:
 | `gnoland-1` | `https://rpc.gno.land:443`, `https://rpc.onbloc.xyz:443` |
 | `onyx-1` | `https://rpc.onyx.testnets.gno.land:443`, `https://onyx.rpc.onbloc.xyz:443` |
 
+**Private tier.** The table also lists the owner's own nodes, on tailnet addresses nobody else can route. With no `-remote`, no `GNOTX_RPCS_<CHAINID>` and no config list, gnotx asks each one for `/status` in parallel, 300 ms for the whole round, once per run.
+One is used, ahead of the public endpoints, only if it serves the expected chain id, is not catching up, and its latest block is under 2 minutes old; `-n` names any it skipped and why.
+Off the tailnet that costs at most 300 ms; `GNOTX_PRIVATE=0` skips the probe entirely.
+
 ```toml
 # $XDG_CONFIG_HOME/gnotx/config.toml (or $GNOTX_CONFIG)
 key     = "mykey"   # signer when the command names none

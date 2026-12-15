@@ -164,6 +164,57 @@ type opts struct {
 	feePct   int64
 	print    bool
 	dry      bool
+
+	cfg     config
+	rpc     *pool    // the endpoints, resolved once, see rpcPool
+	skipped []string // private endpoints the probe dropped, and why
+}
+
+// rpcPool is the ordered endpoint list of o.chain: the private endpoints that
+// passed the probe, then the public ones (or the env / config list).
+func (o *opts) rpcPool() *pool {
+	if o.rpc == nil {
+		var urls []string
+		if c, err := gnochain.Lookup(o.chain); err == nil {
+			urls, o.skipped = endpointsFor(c.ChainID, o.cfg, os.Getenv)
+		}
+		o.rpc = newPool(urls)
+	}
+	return o.rpc
+}
+
+// dial opens a client on url, or on the pool's current endpoint when url is
+// empty.
+func (o *opts) dial(url string) (*gnochain.Client, error) {
+	c, err := gnochain.Lookup(o.chain)
+	if err != nil {
+		return nil, err
+	}
+	if url == "" {
+		p := o.rpcPool()
+		if len(p.urls) == 0 {
+			return nil, fmt.Errorf("no RPC endpoint known for %s", c.ChainID)
+		}
+		url = p.url()
+	}
+	c.RPC = httpURL(url)
+	return gnochain.DialChain(c)
+}
+
+// printRPC is the summary line naming the endpoint in use, and under -n the
+// private endpoints that were skipped.
+func (o *opts) printRPC() {
+	c, err := gnochain.Lookup(o.chain)
+	p := o.rpcPool()
+	if err != nil || len(p.urls) == 0 {
+		return
+	}
+	fmt.Printf("  rpc        %s (%s, %s)\n", p.url(), c.ChainID, rpcKind(p.url(), c.ChainID))
+	if o.dry {
+		for _, s := range o.skipped {
+			fmt.Printf("  %s\n", s)
+		}
+	}
 }
 
 func (o *opts) bind(fs *flag.FlagSet) {
@@ -236,6 +287,7 @@ func parseOpts(fs *flag.FlagSet, o *opts, args []string) int {
 	if err != nil {
 		return errf("config: %v", err)
 	}
+	o.cfg = cfg
 	if err := o.settle(cfg, os.Getenv, gnochain.KeysAt); err != nil {
 		return errf("%v", err)
 	}
@@ -346,7 +398,7 @@ func sizeAndRun(o *opts, what string,
 	build func(gasWanted, gasFee int64) (*std.Tx, error),
 	gnokeyArgs func(gasWanted, gasFee int64) []string,
 ) int {
-	c, err := gnochain.Dial(o.chain)
+	chain, err := gnochain.Lookup(o.chain)
 	if err != nil {
 		return errf("%v", err)
 	}
@@ -354,9 +406,8 @@ func sizeAndRun(o *opts, what string,
 	// Give the simulation the signer's public key, so a first-ever transaction
 	// can be sized too. A missing key here is not fatal: an account that has
 	// already transacted needs nothing.
-	if pub, perr := gnochain.PubKeyForKeyAt(o.home, o.key); perr == nil {
-		c.ProbePubKey = pub
-	} else {
+	pub, perr := gnochain.PubKeyForKeyAt(o.home, o.key)
+	if perr != nil {
 		fmt.Fprintf(os.Stderr, "note: could not resolve the pubkey for key %q (%v).\n"+
 			"      Sizing still works if this account has already transacted on %s.\n", o.key, perr, o.chain)
 	}
@@ -367,8 +418,20 @@ func sizeAndRun(o *opts, what string,
 	}
 
 	// A refusal here is the chain saying the transaction would fail, which is
-	// worth knowing before paying a fee rather than after.
-	gasWanted, used, err := c.SizeGas(probe, o.margin)
+	// worth knowing before paying a fee rather than after. A refusal by the
+	// endpoint (429, a dead node) moves to the next one instead.
+	var gasWanted, used int64
+	err = o.rpcPool().do("the simulation", func(url string) error {
+		c, err := o.dial(url)
+		if err != nil {
+			return err
+		}
+		if perr == nil {
+			c.ProbePubKey = pub
+		}
+		gasWanted, used, err = c.SizeGas(probe, o.margin)
+		return err
+	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "gnotx: the chain would not run this, so there is nothing to size.\n  %v\n", err)
 		return exitDegraded
@@ -376,7 +439,8 @@ func sizeAndRun(o *opts, what string,
 	gasFee := gnochain.GasFeeAt(gasWanted, o.feePct)
 
 	fmt.Printf("%s\n", what)
-	fmt.Printf("  measured   %d gas used (simulated on %s, nothing was signed)\n", used, c.Chain.ChainID)
+	o.printRPC()
+	fmt.Printf("  measured   %d gas used (simulated on %s, nothing was signed)\n", used, chain.ChainID)
 	fmt.Printf("  gas-wanted %d  (%d%% of measured, a ceiling you are not charged for)\n", gasWanted, o.margin)
 	fmt.Printf("  gas-fee    %dugnot = %s GNOT  (%d%% of the ante floor, and paid in full either way)\n",
 		gasFee, gnochain.GNOT(gasFee), o.feePct)
@@ -417,7 +481,11 @@ func tailArgs(o *opts, gasWanted, gasFee int64) []string {
 func (o *opts) commonArgs() []string {
 	var a []string
 	if chain, err := gnochain.Lookup(o.chain); err == nil {
-		a = append(a, "-chainid", chain.ChainID, "-remote", chain.RPC)
+		remote := chain.RPC
+		if p := o.rpcPool(); len(p.urls) > 0 {
+			remote = p.url()
+		}
+		a = append(a, "-chainid", chain.ChainID, "-remote", remote)
 	}
 	if o.home != "" {
 		a = append(a, "-home", o.home)
@@ -527,6 +595,7 @@ func runAddPkg(args []string) int {
 
 	fmt.Printf("addpkg %s from %s (%d files, %d bytes)\n",
 		pkgPath, pkgDir, len(memPkg.Files), memPkgBytes(memPkg))
+	o.printRPC()
 
 	used, how, err := measureAddPkg(&o, msg, base)
 	if err != nil {
@@ -592,7 +661,7 @@ func measureAddPkg(o *opts, msg vm.MsgAddPackage, base []string) (used int64, ho
 // measureKeyless is the send/call trick applied to a deploy. Expected to fail
 // on a current chain, tried anyway because when it works it costs nothing.
 func measureKeyless(o *opts, msg vm.MsgAddPackage) (int64, error) {
-	c, err := gnochain.Dial(o.chain)
+	c, err := o.dial("")
 	if err != nil {
 		return 0, err
 	}
@@ -662,7 +731,7 @@ func parseSimulateOutput(text string, runErr error) (int64, error) {
 // are stored and inert until an approver sends MsgEnablePackage. It watches
 // for that, and a timeout is a warning rather than a failure.
 func reportParked(o *opts, pkgPath string, wait time.Duration) int {
-	c, err := gnochain.Dial(o.chain)
+	c, err := o.dial("")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "\ngnotx: broadcast succeeded, but %v\n", err)
 		return exitOK

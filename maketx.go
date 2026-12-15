@@ -265,6 +265,7 @@ type resolved struct {
 	pubKey    crypto.PubKey
 	chainID   string
 	endpoints []string
+	skipped   []string // private endpoints the probe dropped, and why
 	notes     []string
 }
 
@@ -460,7 +461,12 @@ func resolve(m *maketxCmd, d deps) (*resolved, error) {
 		chainID = v
 	}
 	r.chainID = chainID
-	r.endpoints = dedup(append([]string{remote}, knownEndpoints(chainID, d.cfg, d.getenv)...))
+	if remote != "" {
+		// An explicit -remote is the preference; the private tier is not probed.
+		r.endpoints = dedup(append([]string{remote}, knownEndpoints(chainID, d.cfg, d.getenv)...))
+	} else {
+		r.endpoints, r.skipped = endpointsFor(chainID, d.cfg, d.getenv)
+	}
 	if len(r.endpoints) == 0 {
 		return nil, fmt.Errorf("no RPC endpoint known for %q: pass -remote", chainID)
 	}
@@ -774,6 +780,9 @@ func prepare(args []string, d deps, stdin *os.File) (*prepared, error) {
 		return nil, err
 	}
 	p := &prepared{m: m, r: r, o: o, pool: newPool(r.endpoints), notes: r.notes}
+	if o.dry {
+		p.notes = append(p.notes, r.skipped...)
+	}
 
 	if p.feed, err = stdinFeed(m, o.passFile, stdin); err != nil {
 		return nil, err
@@ -987,7 +996,7 @@ func runMaketx(args []string) int {
 	}
 
 	fmt.Printf("%s, signed by %s\n", p.what(), p.r.keyArg)
-	fmt.Printf("  rpc        %s (%s)\n", p.pool.url(), p.r.chainID)
+	fmt.Printf("  rpc        %s (%s, %s)\n", p.pool.url(), p.r.chainID, rpcKind(p.pool.url(), p.r.chainID))
 	for _, n := range p.notes {
 		fmt.Printf("  %s\n", n)
 	}
@@ -1048,7 +1057,9 @@ $GNOTX_CHAINID, then chainid in the config.
 
 Endpoints per chain: built in, then $XDG_CONFIG_HOME/gnotx/config.toml [rpcs],
 then GNOTX_RPCS_<CHAINID> (e.g. GNOTX_RPCS_ONYX_1=url1,url2), each replacing
-the one before.
+the one before. With none of those and no -remote, the table's private
+endpoints are probed once (300 ms, in parallel) and go first when they serve
+the chain, in sync, with a block under 2 minutes old. GNOTX_PRIVATE=0 skips it.
 `)
 }
 
