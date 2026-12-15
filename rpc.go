@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pelletier/go-toml/v2"
@@ -101,6 +103,78 @@ func knownEndpoints(chainID string, cfg config, getenv func(string) string) []st
 	return nil
 }
 
+// privateBudget is the whole private probe, every endpoint in parallel. For
+// anyone who cannot reach those nodes this is what the tier costs, once.
+const privateBudget = 300 * time.Millisecond
+
+// probePrivate is gnochain.ProbePrivate, swapped out by tests that count calls
+// or must not touch the network.
+var probePrivate = gnochain.ProbePrivate
+
+// privateCache holds one probe round per chain id: a process asks once.
+var privateCache = struct {
+	sync.Mutex
+	m map[string][]gnochain.PrivateProbe
+}{m: map[string][]gnochain.PrivateProbe{}}
+
+func privateProbes(c gnochain.Chain) []gnochain.PrivateProbe {
+	privateCache.Lock()
+	defer privateCache.Unlock()
+	if res, ok := privateCache.m[c.ChainID]; ok {
+		return res
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), privateBudget)
+	defer cancel()
+	res := probePrivate(ctx, c.Private, c.ChainID, time.Now())
+	privateCache.m[c.ChainID] = res
+	return res
+}
+
+// privateOff is GNOTX_PRIVATE=0 (or false, off, no): never probe.
+func privateOff(getenv func(string) string) bool {
+	switch strings.ToLower(strings.TrimSpace(getenv("GNOTX_PRIVATE"))) {
+	case "0", "false", "off", "no":
+		return true
+	}
+	return false
+}
+
+// endpointsFor is the list a command that named no -remote dials: the private
+// endpoints that passed the probe, then the public list. An env or config list
+// for the chain replaces everything, as it always did, and skips the probe.
+// skipped says which private endpoint was dropped and why, for -n.
+func endpointsFor(chainID string, cfg config, getenv func(string) string) (urls, skipped []string) {
+	public := knownEndpoints(chainID, cfg, getenv)
+	if strings.TrimSpace(getenv(envRPCsKey(chainID))) != "" || len(cfg.RPCs[chainID]) > 0 || privateOff(getenv) {
+		return public, nil
+	}
+	c, err := gnochain.Lookup(chainID)
+	if err != nil || c.ChainID != chainID || len(c.Private) == 0 {
+		return public, nil
+	}
+	var kept []string
+	for _, p := range privateProbes(c) {
+		if p.Err == nil {
+			kept = append(kept, p.URL)
+			continue
+		}
+		skipped = append(skipped, fmt.Sprintf("rpc        skipped private %s: %v", p.URL, p.Err))
+	}
+	return dedup(append(kept, public...)), skipped
+}
+
+// rpcKind labels an endpoint for the summary line.
+func rpcKind(url, chainID string) string {
+	if c, err := gnochain.Lookup(chainID); err == nil {
+		for _, p := range c.Private {
+			if canonURL(p) == canonURL(url) {
+				return "private"
+			}
+		}
+	}
+	return "public"
+}
+
 // chainIDForRemote finds the chain a -remote belongs to from the tables alone,
 // which saves a round trip and still works when that remote is the one
 // answering 429.
@@ -114,7 +188,7 @@ func chainIDForRemote(remote string, cfg config, getenv func(string) string) str
 		}
 	}
 	for _, c := range gnochain.Known() {
-		for _, u := range knownEndpoints(c.ChainID, cfg, getenv) {
+		for _, u := range append(knownEndpoints(c.ChainID, cfg, getenv), c.Private...) {
 			if canonURL(u) == want {
 				return c.ChainID
 			}
